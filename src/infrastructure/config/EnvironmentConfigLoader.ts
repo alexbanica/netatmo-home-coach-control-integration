@@ -53,23 +53,35 @@ function parseMappings(document: unknown): readonly ServiceMapping[] {
   const targets = new Set<string>();
   const mappings = entries.map((mapping, index): ServiceMapping => {
     if (!isRecord(mapping)) throw new Error(`Mapping ${index + 1} must be an object`);
-    const expected = ["sourceDeviceName", "targetHomeName", "targetRoomName"] as const;
+    const expected = ["sourceDeviceName", "sourceRoomName", "targetHomeName", "targetRoomName"] as const;
     const keys = Object.keys(mapping);
-    if (keys.length !== expected.length || expected.some((key) => !keys.includes(key))) {
-      throw new Error(`Mapping ${index + 1} must contain only sourceDeviceName, targetHomeName and targetRoomName`);
+    const hasDeviceSource = Object.hasOwn(mapping, "sourceDeviceName");
+    const hasRoomSource = Object.hasOwn(mapping, "sourceRoomName");
+    if (keys.some((key) => !expected.includes(key as typeof expected[number])) ||
+      hasDeviceSource === hasRoomSource || !Object.hasOwn(mapping, "targetHomeName") ||
+      !Object.hasOwn(mapping, "targetRoomName") || keys.length !== 3) {
+      throw new Error(`Mapping ${index + 1} must contain exactly one sourceDeviceName or sourceRoomName, targetHomeName and targetRoomName`);
     }
-    for (const key of expected) {
-      if (typeof mapping[key] !== "string" || mapping[key].trim() === "") {
-        throw new Error(`Mapping ${index + 1} requires a nonempty ${key}`);
-      }
+    const targetHomeName = mapping.targetHomeName;
+    const targetRoomName = mapping.targetRoomName;
+    const sourceName = hasDeviceSource ? mapping.sourceDeviceName : mapping.sourceRoomName;
+    if (typeof targetHomeName !== "string" || targetHomeName.trim() === "") {
+      throw new Error(`Mapping ${index + 1} requires a nonempty targetHomeName`);
     }
-    const sourceDeviceName = mapping.sourceDeviceName as string;
-    const targetHomeName = mapping.targetHomeName as string;
-    const targetRoomName = mapping.targetRoomName as string;
+    if (typeof targetRoomName !== "string" || targetRoomName.trim() === "") {
+      throw new Error(`Mapping ${index + 1} requires a nonempty targetRoomName`);
+    }
+    if (typeof sourceName !== "string" || sourceName.trim() === "") {
+      throw new Error(`Mapping ${index + 1} requires a nonempty ${hasDeviceSource ? "sourceDeviceName" : "sourceRoomName"}`);
+    }
+    if (hasRoomSource && sourceName === targetRoomName) {
+      throw new Error(`Mapping ${index + 1} cannot use its target room as its source room`);
+    }
     const target = JSON.stringify([targetHomeName, targetRoomName]);
     if (targets.has(target)) throw new Error(`Duplicate target in mapping ${index + 1}`);
     targets.add(target);
-    return Object.freeze({ sourceDeviceName, targetHomeName, targetRoomName });
+    if (hasDeviceSource) return Object.freeze({ sourceDeviceName: sourceName, targetHomeName, targetRoomName });
+    return Object.freeze({ sourceRoomName: sourceName, targetHomeName, targetRoomName });
   });
   return Object.freeze(mappings);
 }

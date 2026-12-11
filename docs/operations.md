@@ -2,12 +2,12 @@
 
 ## What the service does
 
-The service reads Home Coach temperatures and configured heating-room
-measurements, then may call Netatmo's undocumented web-app True Temperature
-endpoint to calibrate a room. True Temperature is a sensor calibration. It is
-not a target setpoint, schedule or heating-mode command, and it does not bind a
-Home Coach as a supported external sensor. An accepted API response is not
-evidence that a valve or heating system physically responded.
+The service reads Home Coach temperatures or configured Netatmo Energy room
+measurement history, along with configured heating-room measurements, then may
+call Netatmo's undocumented web-app True Temperature endpoint to calibrate a
+room. True Temperature calibrates a room sensor. Setpoints, schedules, heating
+modes, and device pairing are outside the service’s scope. An accepted API
+response alone leaves the physical valve and heating behavior unverified.
 
 The app endpoint and direct web-login flow are undocumented and may change.
 Only a zero-adjustment response was observed during planning; a changed-write
@@ -30,8 +30,9 @@ cp -n config.example.json config.json
 ```
 
 The JSON document has exactly one top-level key, `mappings`, containing a
-nonempty array. Each entry must contain only these three nonempty, case-sensitive
-and Unicode-preserving names:
+nonempty array. Each entry has exactly one source name plus the destination
+home and room names. Use `sourceDeviceName` for a Home Coach source, or
+`sourceRoomName` for a thermostat's assigned room:
 
 ```json
 {
@@ -40,16 +41,38 @@ and Unicode-preserving names:
       "sourceDeviceName": "Home Coach Living Room",
       "targetHomeName": "Example Home",
       "targetRoomName": "Living Room"
+    },
+    {
+      "sourceRoomName": "Other",
+      "targetHomeName": "Example Home",
+      "targetRoomName": "Dressing Room"
     }
   ]
 }
 ```
 
-Names must exactly match Netatmo's discovered names. No fuzzy matching is
-performed. A source device may feed multiple target rooms, but a home/room
-target may appear only once. Missing or ambiguous discovery results skip that
-mapping; the service never selects an arbitrary device or room. Configuration
-is loaded at startup, so edits require a restart.
+Use the exact nonblank names shown in Netatmo, including case and Unicode.
+Both source types can be used together. A source may feed multiple targets,
+and each home/room target may appear only once. If `Dressing Room` already has
+a Home Coach mapping, replace that entry with the room-source mapping.
+A room source must be in `targetHomeName` and differ from `targetRoomName`.
+Missing or ambiguous matches skip that mapping. Configuration loads at
+startup, so edits require a restart.
+
+Choose the Netatmo room whose ambient reading represents the thermostat.
+The service uses the newest timestamped ambient sample from that room's
+Energy measurement history at native resolution. The destination's current
+temperature comes from room status.
+
+When moving the thermostat, change `targetRoomName` in the same file to the
+intended destination. Keep `sourceRoomName` set to the thermostat's assigned
+Netatmo room, such as `Other`. Wait for the thermostat to settle and for
+Netatmo to report a fresh sample taken at the new location before restarting.
+The service follows the configured names and has no physical location input.
+
+Before enabling live writes for this source, obtain separately authorized
+read-only provider evidence for account access, payload shape, and sample
+freshness. Physical thermostat behavior also remains unverified.
 
 Connection credentials and runtime settings come from environment variables.
 `CONFIG_FILE` selects the JSON file and defaults to `./config.json`.
@@ -87,8 +110,9 @@ acquisition UI and never obtains OAuth credentials for you. The
 Temperature endpoint accepts a particular token; an observed token was
 rejected by that endpoint.
 
-The OAuth token is used for Home Coach, homes and room-status reads. If only
-`ACCESS_TOKEN` is configured, the service logs an access-token-only warning:
+The OAuth token is used for Home Coach, homes, room-status, and Energy room
+measurement history reads. If only `ACCESS_TOKEN` is configured, the service
+logs an access-token-only warning because
 it cannot recover automatically when that token expires. To enable the
 optional refresh attempt, provide `REFRESH_TOKEN`, `CLIENT_ID` and
 `CLIENT_SECRET` together. For a GET, the service can refresh once per cycle
@@ -217,13 +241,13 @@ files; `npm test` runs the domain and application business-rule unit suite.
 
 ## Reading checks and calibration limits
 
-The Home Coach source must have a finite temperature and valid timestamp. By
-default, readings older than 15 minutes are skipped; timestamps more than 60
-seconds in the future are also skipped. These age checks apply to the Home
-Coach source. The target room temperature is fetched from a new `homestatus`
-response during the current cycle; receiving that HTTP response does not prove
-the underlying sensor sample itself is fresh because the service does not
-validate a target-sensor timestamp.
+Each source must have a finite temperature and valid sample timestamp. By
+default, readings older than 15 minutes are skipped. The service also skips
+timestamps more than 60 seconds in the future. These checks apply to both the
+Home Coach source and the timestamped ambient sample read from Energy room
+history, and the source age is checked again immediately before a possible
+write. The target room temperature is fetched from a new `homestatus` response
+during the current cycle. The service leaves the target sample age unverified.
 
 The source and current target values are rounded to one decimal Celsius. Equal
 rounded values are a no-op. `MAX_CORRECTION_C` caps the absolute signed

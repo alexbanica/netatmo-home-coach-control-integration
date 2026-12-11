@@ -1,5 +1,5 @@
-import type { CalibrationMapping } from "../models/CalibrationMapping.js";
-import type { MappingResolution, SourceResolution, TargetResolution } from "../models/CalibrationTypes.js";
+import type { CalibrationMapping, DeviceCalibrationMapping, RoomCalibrationMapping } from "../models/CalibrationMapping.js";
+import type { MappingResolution, RoomSourceResolution, SourceResolution, TargetResolution } from "../models/CalibrationTypes.js";
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -18,7 +18,7 @@ function sourceName(device: Record<string, unknown>): unknown {
 }
 
 export class MappingResolver {
-  resolveSource(devicesResponse: unknown, mapping: CalibrationMapping): SourceResolution {
+  resolveSource(devicesResponse: unknown, mapping: DeviceCalibrationMapping): SourceResolution {
     const devices = listAt(record(devicesResponse)?.body, "devices");
     const matchingDevices = devices.filter((item) => {
       const device = record(item);
@@ -32,6 +32,22 @@ export class MappingResolver {
     if (!temperature(sourceTemperature)) return { mapping, reason: "source_temperature_invalid" };
     if (!temperature(timestamp)) return { mapping, reason: "source_timestamp_invalid", sourceTemperature };
     return { mapping, sourceTemperature, timestamp };
+  }
+
+  resolveRoomSource(homesResponse: unknown, mapping: RoomCalibrationMapping): RoomSourceResolution {
+    const homes = listAt(record(homesResponse)?.body, "homes");
+    const matchingHomes = homes.filter((item) => record(item)?.name === mapping.targetHomeName);
+    const home = unique(homes, (item) => item.name === mapping.targetHomeName);
+    if (!home) return { mapping, reason: matchingHomes.length > 1 ? "home_ambiguous" : "home_not_found" };
+    if (typeof home.id !== "string" || home.id.length === 0 || !Array.isArray(home.rooms)) {
+      return { mapping, reason: "source_room_unavailable" };
+    }
+    const matchingRooms = home.rooms.filter((item) => record(item)?.name === mapping.sourceRoomName);
+    const room = unique(home.rooms, (item) => item.name === mapping.sourceRoomName);
+    if (!room) return { mapping, reason: matchingRooms.length > 1 ? "source_room_ambiguous" : "source_room_not_found" };
+    if (typeof room.id !== "string" || room.id.length === 0) return { mapping, reason: "source_room_unavailable" };
+    if (room.reachable === false) return { mapping, reason: "source_room_unreachable" };
+    return { mapping, roomId: room.id };
   }
 
   resolveTarget(homesResponse: unknown, mapping: CalibrationMapping): TargetResolution {
@@ -49,7 +65,7 @@ export class MappingResolver {
     return { mapping, homeId, roomId: room.id };
   }
 
-  resolve(devicesResponse: unknown, homesResponse: unknown, mapping: CalibrationMapping): MappingResolution {
+  resolve(devicesResponse: unknown, homesResponse: unknown, mapping: DeviceCalibrationMapping): MappingResolution {
     const source = this.resolveSource(devicesResponse, mapping);
     if ("reason" in source) return source;
     const target = this.resolveTarget(homesResponse, mapping);

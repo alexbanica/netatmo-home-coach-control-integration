@@ -1,4 +1,4 @@
-import type { CalibrationRequest, SynchronizationGatewayInterface } from "../../application/ports/SynchronizationGatewayInterface.js";
+import type { CalibrationRequest, RoomTemperatureReading, SynchronizationGatewayInterface } from "../../application/ports/SynchronizationGatewayInterface.js";
 import { NetatmoApiError } from "./NetatmoApiError.js";
 import type { LoggerInterface } from "../../shared/logging/interfaces/LoggerInterface.js";
 
@@ -58,7 +58,9 @@ function parseResponse(response: HttpResponse, operation: string): unknown {
   try {
     return JSON.parse(response.text) as unknown;
   } catch {
-    throw new NetatmoApiError(`${operation} returned invalid JSON`, { code: "INVALID_JSON", status: response.status });
+    const retryAfter = response.headers?.get("retry-after");
+    const retryAfterMs = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : undefined;
+    throw new NetatmoApiError(`${operation} returned invalid JSON`, { code: "INVALID_JSON", status: response.status, retryAfterMs });
   }
 }
 
@@ -89,6 +91,24 @@ function hasApiError(body: unknown): boolean {
 function errorDetails(body: unknown): ApiErrorBody | undefined {
   if (!isRecord(body) || !isRecord(body.error)) return undefined;
   return body.error;
+}
+
+function roomTemperatureReading(body: unknown): RoomTemperatureReading | undefined {
+  if (!isRecord(body) || !isRecord(body.body)) return undefined;
+  let latestTimestamp = -Infinity;
+  let latestValue: unknown;
+  for (const [timestampKey, value] of Object.entries(body.body)) {
+    if (!/^\d+$/.test(timestampKey)) continue;
+    const timestamp = Number(timestampKey);
+    if (timestamp > latestTimestamp) {
+      latestTimestamp = timestamp;
+      latestValue = value;
+    }
+  }
+  if (!Number.isSafeInteger(latestTimestamp)) return undefined;
+  const temperature = Array.isArray(latestValue) && latestValue.length === 1 ? latestValue[0] : undefined;
+  if (typeof temperature !== "number" || !Number.isFinite(temperature)) return undefined;
+  return { temperatureCelsius: temperature, timestamp: latestTimestamp };
 }
 
 /** Read-only OAuth API and the separate app.netatmo.net calibration surface. */
@@ -155,6 +175,20 @@ export class NetatmoClient implements SynchronizationGatewayInterface {
     const body = parseResponse(response, "homestatus");
     if (responseStatus(response) < 200 || responseStatus(response) >= 300 || hasApiError(body)) throw apiError(body, response, "homestatus");
     return body;
+  }
+
+  async getRoomTemperature(homeId: string, roomId: string, options?: { readonly signal?: AbortSignal }): Promise<RoomTemperatureReading | undefined> {
+    if (typeof homeId !== "string" || !homeId) throw new TypeError("homeId is required");
+    if (typeof roomId !== "string" || !roomId) throw new TypeError("roomId is required");
+    const query = new URLSearchParams({
+      home_id: homeId,
+      room_id: roomId,
+      scale: "max",
+      type: "temperature",
+      optimize: "false"
+    });
+    const body = await this.#read(`getroommeasure?${query}`, options);
+    return roomTemperatureReading(body);
   }
 
   async #webToken({ signal }: { readonly signal?: AbortSignal } = {}): Promise<string> {

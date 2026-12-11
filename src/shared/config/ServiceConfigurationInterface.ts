@@ -1,8 +1,16 @@
-export interface ServiceMapping {
+export interface ServiceDeviceMapping {
   readonly sourceDeviceName: string;
+  readonly sourceRoomName?: never;
   readonly targetHomeName: string;
   readonly targetRoomName: string;
 }
+export interface ServiceRoomMapping {
+  readonly sourceRoomName: string;
+  readonly sourceDeviceName?: never;
+  readonly targetHomeName: string;
+  readonly targetRoomName: string;
+}
+export type ServiceMapping = ServiceDeviceMapping | ServiceRoomMapping;
 export interface ServiceCredentials {
   readonly accessToken: string;
   readonly refreshToken?: string;
