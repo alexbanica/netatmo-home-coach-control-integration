@@ -2,25 +2,29 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { TemperatureSynchronizationService } from "../../../src/application/services/TemperatureSynchronizationService.js";
 import type { SynchronizationGatewayInterface, CalibrationRequest } from "../../../src/application/ports/SynchronizationGatewayInterface.js";
+import type { CalibrationMapping, RoomCalibrationMapping } from "../../../src/domain/models/CalibrationMapping.js";
 import type { LoggerInterface } from "../../../src/shared/logging/interfaces/LoggerInterface.js";
 import type { ClockInterface } from "../../../src/shared/clock/interfaces/ClockInterface.js";
 
 const now = 1_800_000_000_000;
 const mapping = { sourceDeviceName: "Coach A", targetHomeName: "Home", targetRoomName: "Room A" };
+const roomMapping: RoomCalibrationMapping = { sourceRoomName: "Other", targetHomeName: "Home", targetRoomName: "Room A" };
 const source = (temp = 21.26, time = now / 1000, name = "Coach A") => ({ module_name: name, dashboard_data: { Temperature: temp, time_utc: time } });
 const home = (rooms: unknown[] = [{ id: "room-id", name: "Room A" }]) => ({ id: "home-id", name: "Home", rooms });
 const status = (temp: unknown = 20.04, id = "room-id") => ({ body: { home: { rooms: [{ id, therm_measured_temperature: temp }] } } });
 
-function setup(options: { mappings?: typeof mapping[]; devices?: unknown[]; homes?: unknown[]; statuses?: unknown[]; writes?: unknown[]; writeErrors?: unknown[]; dryRun?: boolean; retryUnchangedCycles?: number; maxCorrectionC?: number; records?: readonly { homeId: string; roomId: string; preWriteTemperature: number }[]; store?: { save(records: readonly { homeId: string; roomId: string; preWriteTemperature: number }[]): Promise<void> } } = {}) {
+function setup(options: { mappings?: CalibrationMapping[]; devices?: unknown[]; homes?: unknown[]; statuses?: unknown[]; roomReadings?: ({ temperatureCelsius: number; timestamp: number } | undefined)[]; writes?: unknown[]; writeErrors?: unknown[]; dryRun?: boolean; retryUnchangedCycles?: number; maxCorrectionC?: number; records?: readonly { homeId: string; roomId: string; preWriteTemperature: number }[]; store?: { save(records: readonly { homeId: string; roomId: string; preWriteTemperature: number }[]): Promise<void> } } = {}) {
   const calls: string[] = [];
   const logs: Readonly<Record<string, unknown>>[] = [];
   const requests: CalibrationRequest[] = [];
   let time = now;
   let statusIndex = 0;
+  let roomReadingIndex = 0;
   let writeIndex = 0;
   const gateway: SynchronizationGatewayInterface = {
     async getHomeCoachData() { calls.push("coach"); return { body: { devices: options.devices ?? [source()] } }; },
     async getHomesData() { calls.push("homes"); return { body: { homes: options.homes ?? [home()] } }; },
+    async getRoomTemperature(homeId, roomId, requestOptions) { calls.push(`room-source:${homeId}/${roomId}`); void requestOptions; return options.roomReadings?.[roomReadingIndex++]; },
     async getHomeStatus() { calls.push("status"); return (options.statuses ?? [status()])[statusIndex++]; },
     async calibrateRoom(request: CalibrationRequest) {
       requests.push(request);
@@ -126,7 +130,7 @@ test("dry-run performs reads and never writes", async () => {
 test("takes a new target reading on every mapping and every cycle while holding unchanged rooms", async () => {
   const calls: string[] = []; let statusIndex = 0;
   const gateway: SynchronizationGatewayInterface = {
-    async getHomeCoachData() { return { body: { devices: [source()] } }; }, async getHomesData() { return { body: { homes: [home([{ id: "a", name: "Room A" }, { id: "b", name: "Room B" }])] } }; },
+    async getHomeCoachData() { return { body: { devices: [source()] } }; }, async getHomesData() { return { body: { homes: [home([{ id: "a", name: "Room A" }, { id: "b", name: "Room B" }])] } }; }, async getRoomTemperature() { return undefined; },
     async getHomeStatus() { calls.push("status"); const readings = [{ id: "a", temp: 20 }, { id: "b", temp: 20 }, { id: "a", temp: 21.3 }, { id: "b", temp: 20 }]; const reading = readings[statusIndex++]!; return status(reading.temp, reading.id); }, async calibrateRoom() { calls.push("write"); return { outcome: "updated" }; }
   };
   const service = new TemperatureSynchronizationService({ mappings: [mapping, { ...mapping, targetRoomName: "Room B" }], maxReadingAgeMinutes: 15, dryRun: false }, gateway, { log() {} }, { now: () => now });
@@ -161,6 +165,7 @@ test("discovery failure fails each mapping and a rate limit stops later mappings
   const gateway: SynchronizationGatewayInterface = {
     async getHomeCoachData() { return { body: { devices: [source()] } }; },
     async getHomesData() { return { body: { homes: [home([{ id: "room-id", name: "Room A" }, { id: "room-2", name: "Room B" }])] } }; },
+    async getRoomTemperature() { return undefined; },
     async getHomeStatus(_homeId, _options) { return status(20, writeCount === 0 ? "room-id" : "room-2"); },
     async calibrateRoom() { writeCount++; throw Object.assign(new Error("limited"), { status: 429, retryAfterMs: 1250 }); }
   };
@@ -278,6 +283,7 @@ test("changed Home Coach reference is recalculated after a hold and a threshold 
   const gateway: SynchronizationGatewayInterface = {
     async getHomeCoachData() { return { body: { devices: [source(coachTemperature)] } }; },
     async getHomesData() { return { body: { homes: [home()] } }; },
+    async getRoomTemperature() { return undefined; },
     async getHomeStatus() { return status(20); },
     async calibrateRoom(request) {
       candidates.push(request.correctedTemperature);
@@ -317,4 +323,130 @@ test("failed state save is flushed next cycle before another room can write", as
   await s.service.execute();
   assert.equal(saves, 3);
   assert.equal(s.requests.length, 2);
+});
+
+test("room source calibrates by its resolved ID, skips coach discovery, and records redacted attribution", async () => {
+  const s = setup({
+    mappings: [roomMapping],
+    homes: [home([{ id: "source-id", name: "Other" }, { id: "room-id", name: "Room A" }])],
+    roomReadings: [{ temperatureCelsius: 21.26, timestamp: now / 1000 }],
+    statuses: [{ body: { home: { rooms: [
+      { id: "source-id", reachable: true },
+      { id: "room-id", therm_measured_temperature: 20.04 }
+    ] } } }]
+  });
+  const result = await s.service.execute({ cycleId: 7 });
+  assert.equal(result.outcomes[0]?.outcome, "updated");
+  assert.equal(result.outcomes[0]?.sourceRoomName, "Other");
+  assert.equal(result.outcomes[0]?.sourceDeviceName, undefined);
+  assert.deepEqual(s.calls, ["homes", "room-source:home-id/source-id", "status", "write"]);
+  assert.equal(s.requests[0]?.homeId, "home-id");
+  assert.equal(s.requests[0]?.roomId, "room-id");
+  assert.equal(s.requests[0]?.correctedTemperature, 21.3);
+  assert.equal(s.logs[0]?.sourceRoomName, "Other");
+  assert.equal(s.logs[0]?.mapping, "Other -> Home/Room A");
+});
+
+test("room source dry-run reads both temperatures and computes the decision without writing", async () => {
+  const s = setup({ mappings: [roomMapping], dryRun: true, homes: [home([{ id: "source-id", name: "Other" }, { id: "room-id", name: "Room A" }])], roomReadings: [{ temperatureCelsius: 21, timestamp: now / 1000 }], statuses: [{ body: { home: { rooms: [{ id: "source-id", reachable: true }, { id: "room-id", therm_measured_temperature: 20 }] } } }] });
+  const outcome = (await s.service.execute()).outcomes[0];
+  assert.equal(outcome?.reason, "dry_run");
+  assert.equal(outcome?.correctedTemperature, 21);
+  assert.equal(s.calls.includes("coach"), false);
+  assert.equal(s.calls.includes("write"), false);
+});
+
+test("room source resolution skips missing, ambiguous, unavailable, and explicitly unreachable rooms before read or write", async () => {
+  const cases: { homes: unknown[]; reason: string }[] = [
+    { homes: [home()], reason: "source_room_not_found" },
+    { homes: [home([{ id: "a", name: "Other" }, { id: "b", name: "Other" }, { id: "room-id", name: "Room A" }])], reason: "source_room_ambiguous" },
+    { homes: [home([{ name: "Other" }, { id: "room-id", name: "Room A" }])], reason: "source_room_unavailable" },
+    { homes: [home([{ id: "source-id", name: "Other", reachable: false }, { id: "room-id", name: "Room A" }])], reason: "source_room_unreachable" }
+  ];
+  for (const item of cases) {
+    const s = setup({ mappings: [roomMapping], homes: item.homes });
+    assert.equal((await s.service.execute()).outcomes[0]?.reason, item.reason);
+    assert.equal(s.calls.some((call) => call.startsWith("room-source:")), false);
+    assert.equal(s.calls.includes("write"), false);
+  }
+});
+
+test("room source rejects unusable, stale, and future samples and rechecks age before a write", async () => {
+  for (const [reading, reason] of [
+    [undefined, "source_temperature_invalid"],
+    [{ temperatureCelsius: 21, timestamp: now / 1000 - 901 }, "source_stale"],
+    [{ temperatureCelsius: 21, timestamp: now / 1000 + 61 }, "source_timestamp_future"]
+  ] as const) {
+    const s = setup({ mappings: [roomMapping], homes: [home([{ id: "source-id", name: "Other" }, { id: "room-id", name: "Room A" }])], roomReadings: [reading] });
+    assert.equal((await s.service.execute()).outcomes[0]?.reason, reason);
+    assert.equal(s.calls.includes("status"), false);
+    assert.equal(s.calls.includes("write"), false);
+  }
+  const s = setup({ mappings: [roomMapping], homes: [home([{ id: "source-id", name: "Other" }, { id: "room-id", name: "Room A" }])], roomReadings: [{ temperatureCelsius: 25, timestamp: now / 1000 }] });
+  s.gateway.calibrateRoom = async ({ beforeWrite }) => {
+    s.setTime(now + 901_000);
+    const reason = await beforeWrite?.();
+    if (reason) throw Object.assign(new Error(), { code: "SOURCE_STALE" });
+    return { outcome: "updated" };
+  };
+  const late = await s.service.execute();
+  assert.equal(late.outcomes[0]?.reason, "source_stale");
+});
+
+test("room source status confirms same-home reachability and prevents aliasing the target", async () => {
+  const config = { mappings: [roomMapping], homes: [home([{ id: "source-id", name: "Other" }, { id: "room-id", name: "Room A" }])], roomReadings: [{ temperatureCelsius: 25, timestamp: now / 1000 }] };
+  const unreachable = setup({ ...config, statuses: [{ body: { home: { rooms: [{ id: "source-id", reachable: false }, { id: "room-id", therm_measured_temperature: 20 }] } } }] });
+  assert.equal((await unreachable.service.execute()).outcomes[0]?.reason, "source_room_unreachable");
+  assert.equal(unreachable.calls.includes("write"), false);
+
+  const ambiguous = setup({ ...config, statuses: [{ body: { home: { rooms: [
+    { id: "source-id", reachable: true },
+    { id: "source-id", reachable: false },
+    { id: "room-id", therm_measured_temperature: 20 }
+  ] } } }] });
+  assert.equal((await ambiguous.service.execute()).outcomes[0]?.reason, "source_room_unreachable");
+  assert.equal(ambiguous.calls.includes("write"), false);
+
+  const missing = setup({ ...config, statuses: [status(20)] });
+  assert.equal((await missing.service.execute()).outcomes[0]?.outcome, "updated");
+  assert.equal(missing.calls.includes("write"), true);
+
+  const aliased = setup({ mappings: [roomMapping], homes: [home([{ id: "room-id", name: "Other" }, { id: "room-id", name: "Room A" }])], roomReadings: [{ temperatureCelsius: 25, timestamp: now / 1000 }] });
+  assert.equal((await aliased.service.execute()).outcomes[0]?.outcome, "skipped");
+  assert.equal(aliased.calls.includes("write"), false);
+});
+
+test("mixed cycles isolate ordinary room source failures while preserving global rate limits", async () => {
+  const coachMapping = { ...mapping, targetRoomName: "Room B" };
+  const s = setup({ mappings: [roomMapping, coachMapping], homes: [home([{ id: "source-id", name: "Other" }, { id: "room-id", name: "Room A" }, { id: "room-b", name: "Room B" }])], roomReadings: [undefined], devices: [source()], statuses: [status(20, "room-b")] });
+  const originalRead = s.gateway.getRoomTemperature.bind(s.gateway);
+  s.gateway.getRoomTemperature = async (...args) => { if (args[1] === "source-id") throw new Error("private provider detail"); return originalRead(...args); };
+  const failedRoom = await s.service.execute();
+  assert.equal(failedRoom.outcomes[0]?.reason, "source_read_failed");
+  assert.equal(failedRoom.outcomes[1]?.outcome, "updated");
+  assert.equal(JSON.stringify(s.logs).includes("private provider detail"), false);
+
+  const limited = setup({ mappings: [roomMapping, coachMapping], homes: [home([{ id: "source-id", name: "Other" }, { id: "room-id", name: "Room A" }, { id: "room-b", name: "Room B" }])], roomReadings: [undefined], devices: [source()] });
+  limited.gateway.getRoomTemperature = async () => { throw Object.assign(new Error(), { status: 429, retryAfterMs: 2000 }); };
+  const rateLimited = await limited.service.execute();
+  assert.equal(rateLimited.retryAfterMs, 2000);
+  assert.equal(rateLimited.outcomes[0]?.reason, "rate_limited");
+  assert.equal(rateLimited.outcomes[1]?.reason, "rate_limited");
+  assert.equal(limited.calls.includes("coach"), true);
+});
+
+test("mixed ordinary coach discovery failure affects only coach mappings and coach-only failure preserves early return", async () => {
+  const coachMapping = { ...mapping, targetRoomName: "Room B" };
+  const mixed = setup({ mappings: [roomMapping, coachMapping], homes: [home([{ id: "source-id", name: "Other" }, { id: "room-id", name: "Room A" }, { id: "room-b", name: "Room B" }])], roomReadings: [{ temperatureCelsius: 21, timestamp: now / 1000 }], statuses: [{ body: { home: { rooms: [{ id: "source-id", reachable: true }, { id: "room-id", therm_measured_temperature: 20 }, { id: "room-b", therm_measured_temperature: 20 }] } } }] });
+  mixed.gateway.getHomeCoachData = async () => { throw new Error("private coach detail"); };
+  const outcomes = (await mixed.service.execute()).outcomes;
+  assert.equal(outcomes[0]?.outcome, "updated");
+  assert.equal(outcomes[1]?.reason, "discovery_failed");
+  assert.equal(JSON.stringify(mixed.logs).includes("private coach detail"), false);
+
+  const coachOnly = setup();
+  coachOnly.gateway.getHomeCoachData = async () => { coachOnly.calls.push("coach"); throw undefined; };
+  const failed = await coachOnly.service.execute();
+  assert.equal(failed.outcomes[0]?.reason, "discovery_failed");
+  assert.deepEqual(coachOnly.calls, ["coach"]);
 });

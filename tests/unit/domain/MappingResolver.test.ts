@@ -31,3 +31,35 @@ test("mapping resolver preserves empty and case-mismatched string module names w
     assert.deepEqual(resolveSource(moduleName), { mapping, reason: "source_not_found" }, `module_name=${JSON.stringify(moduleName)}`);
   }
 });
+
+const roomMapping = { sourceRoomName: "Other", targetHomeName: "Home", targetRoomName: "Room" };
+
+function resolveRoomSource(rooms: unknown[]) {
+  return new MappingResolver().resolveRoomSource(
+    { body: { homes: [{ id: "home-id", name: "Home", rooms }] } },
+    roomMapping
+  );
+}
+
+test("mapping resolver resolves a room source by exact name inside the configured home", () => {
+  assert.deepEqual(resolveRoomSource([
+    { id: "source-id", name: "Other" },
+    { id: "room-id", name: "Room" }
+  ]), { mapping: roomMapping, roomId: "source-id" });
+});
+
+test("mapping resolver reports missing, ambiguous, and unreachable room sources", () => {
+  assert.deepEqual(resolveRoomSource([{ id: "room-id", name: "Room" }]), { mapping: roomMapping, reason: "source_room_not_found" });
+  assert.deepEqual(resolveRoomSource([
+    { id: "source-a", name: "Other" }, { id: "source-b", name: "Other" }
+  ]), { mapping: roomMapping, reason: "source_room_ambiguous" });
+  assert.deepEqual(resolveRoomSource([{ id: "source-id", name: "Other", reachable: false }]), { mapping: roomMapping, reason: "source_room_unreachable" });
+});
+
+test("mapping resolver does not match a room source outside its configured home", () => {
+  const result = new MappingResolver().resolveRoomSource({ body: { homes: [
+    { id: "home-id", name: "Home", rooms: [{ id: "target-id", name: "Room" }] },
+    { id: "other-home", name: "Other Home", rooms: [{ id: "source-id", name: "Other" }] }
+  ] } }, roomMapping);
+  assert.deepEqual(result, { mapping: roomMapping, reason: "source_room_not_found" });
+});

@@ -45,7 +45,7 @@ function retryDelay(error: unknown): number {
   return typeof delay === "number" && Number.isFinite(delay) && delay > 0 ? Math.ceil(delay) : 0;
 }
 function result(mapping: CalibrationMapping, outcome: CycleOutcome["outcome"], reason?: string, extra: Partial<CycleOutcome> = {}): CycleOutcome {
-  return { sourceDeviceName: mapping.sourceDeviceName, targetHomeName: mapping.targetHomeName, targetRoomName: mapping.targetRoomName, outcome, ...(reason ? { reason } : {}), ...extra };
+  return { ...(mapping.sourceRoomName === undefined ? { sourceDeviceName: mapping.sourceDeviceName } : { sourceRoomName: mapping.sourceRoomName }), targetHomeName: mapping.targetHomeName, targetRoomName: mapping.targetRoomName, outcome, ...(reason ? { reason } : {}), ...extra };
 }
 
 /** Executes one deterministic, sequential synchronization cycle through injected ports. */
@@ -92,12 +92,14 @@ export class TemperatureSynchronizationService implements TemperatureSynchroniza
 
   private emit(mapping: CalibrationMapping, outcome: CycleOutcome, cycleId: number | string): void {
     try {
+      const sourceName = outcome.sourceRoomName ?? outcome.sourceDeviceName;
       this.logger.log({
         event: outcome.reason ? `sync.mapping.${outcome.reason}` : "sync.mapping.updated",
         cycleId,
-        mapping: `${mapping.sourceDeviceName} -> ${mapping.targetHomeName}/${mapping.targetRoomName}`,
+        mapping: `${sourceName} -> ${mapping.targetHomeName}/${mapping.targetRoomName}`,
         outcome: outcome.outcome,
-        sourceDeviceName: mapping.sourceDeviceName,
+        sourceDeviceName: outcome.sourceDeviceName,
+        sourceRoomName: outcome.sourceRoomName,
         targetHomeName: mapping.targetHomeName,
         targetRoomName: mapping.targetRoomName,
         sourceTemperature: outcome.sourceTemperature,
@@ -136,12 +138,26 @@ export class TemperatureSynchronizationService implements TemperatureSynchroniza
     try {
       this.gateway.beginCycle?.();
       let coachData: unknown;
+      let coachError: unknown;
+      let coachFailed = false;
       let homesData: unknown;
-      try {
-        coachData = await this.gateway.getHomeCoachData({ signal });
-        if (signal?.aborted) throw Object.assign(new Error("Aborted"), { name: "AbortError" });
-        homesData = await this.gateway.getHomesData({ signal });
-      } catch (error) {
+      const needsCoach = mappings.some((mapping) => mapping.sourceRoomName === undefined);
+      const hasRoomMappings = mappings.some((mapping) => mapping.sourceRoomName !== undefined);
+      if (needsCoach) {
+        try { coachData = await this.gateway.getHomeCoachData({ signal }); }
+        catch (error) {
+          if (halt(error, 0)) return { outcomes, retryAfterMs };
+          coachError = error;
+          coachFailed = true;
+        }
+        if (signal?.aborted) { completeRemaining(0, "skipped", "aborted"); return { outcomes, retryAfterMs }; }
+        if (coachFailed && !hasRoomMappings) {
+          completeRemaining(0, "failed", "discovery_failed", failCode(coachError));
+          return { outcomes, retryAfterMs };
+        }
+      }
+      try { homesData = await this.gateway.getHomesData({ signal }); }
+      catch (error) {
         if (halt(error, 0)) return { outcomes, retryAfterMs };
         completeRemaining(0, "failed", "discovery_failed", failCode(error));
         return { outcomes, retryAfterMs };
@@ -149,16 +165,49 @@ export class TemperatureSynchronizationService implements TemperatureSynchroniza
       for (let index = 0; index < mappings.length; index += 1) {
         const mapping = mappings[index]!;
         if (signal?.aborted) { completeRemaining(index, "skipped", "aborted"); break; }
-        const source = this.resolver.resolveSource(coachData, mapping);
-        if ("reason" in source) {
-          add(mapping, result(mapping, "skipped", source.reason, source.sourceTemperature === undefined ? {} : { sourceTemperature: this.policy.roundCelsius(source.sourceTemperature) }));
-          continue;
+        let sourceTemperatureValue: number;
+        let sourceTimestamp: number;
+        let sourceRoomId: string | undefined;
+        let resolvedTarget: ReturnType<MappingResolver["resolveTarget"]> | undefined;
+        if (mapping.sourceRoomName !== undefined) {
+          const sourceRoom = this.resolver.resolveRoomSource(homesData, mapping);
+          if ("reason" in sourceRoom) { add(mapping, result(mapping, "skipped", sourceRoom.reason)); continue; }
+          const roomTarget = this.resolver.resolveTarget(homesData, mapping);
+          if ("reason" in roomTarget) { add(mapping, result(mapping, "skipped", roomTarget.reason)); continue; }
+          resolvedTarget = roomTarget;
+          sourceRoomId = sourceRoom.roomId;
+          let reading: unknown;
+          try { reading = await this.gateway.getRoomTemperature(roomTarget.homeId, sourceRoom.roomId, { signal }); }
+          catch (error) {
+            if (halt(error, index)) break;
+            add(mapping, result(mapping, "failed", "source_read_failed", { errorCode: failCode(error) })); continue;
+          }
+          if (signal?.aborted) { completeRemaining(index, "skipped", "aborted"); break; }
+          const sample = record(reading);
+          if (!sample || typeof sample.temperatureCelsius !== "number" || !Number.isFinite(sample.temperatureCelsius)) {
+            add(mapping, result(mapping, "skipped", "source_temperature_invalid")); continue;
+          }
+          if (typeof sample.timestamp !== "number" || !Number.isFinite(sample.timestamp)) {
+            add(mapping, result(mapping, "skipped", "source_timestamp_invalid", { sourceTemperature: this.policy.roundCelsius(sample.temperatureCelsius) })); continue;
+          }
+          sourceTemperatureValue = sample.temperatureCelsius;
+          sourceTimestamp = sample.timestamp;
+        } else {
+          if (coachFailed) { add(mapping, result(mapping, "failed", "discovery_failed", { errorCode: failCode(coachError) })); continue; }
+          const source = this.resolver.resolveSource(coachData, mapping);
+          if ("reason" in source) {
+            add(mapping, result(mapping, "skipped", source.reason, source.sourceTemperature === undefined ? {} : { sourceTemperature: this.policy.roundCelsius(source.sourceTemperature) }));
+            continue;
+          }
+          sourceTemperatureValue = source.sourceTemperature;
+          sourceTimestamp = source.timestamp;
         }
-        const sourceTemperature = this.policy.roundCelsius(source.sourceTemperature);
-        const staleReason = this.policy.sourceAgeReason(source.timestamp, this.configuration.maxReadingAgeMinutes, this.clock.now());
+        const sourceTemperature = this.policy.roundCelsius(sourceTemperatureValue);
+        const staleReason = this.policy.sourceAgeReason(sourceTimestamp, this.configuration.maxReadingAgeMinutes, this.clock.now());
         if (staleReason) { add(mapping, result(mapping, "skipped", staleReason, { sourceTemperature })); continue; }
-        const target = this.resolver.resolveTarget(homesData, mapping);
+        const target = resolvedTarget ?? this.resolver.resolveTarget(homesData, mapping);
         if ("reason" in target) { add(mapping, result(mapping, "skipped", target.reason, { sourceTemperature })); continue; }
+        if (sourceRoomId && sourceRoomId === target.roomId) { add(mapping, result(mapping, "skipped", "source_room_matches_target", { sourceTemperature })); continue; }
         let status: unknown;
         try { status = await this.gateway.getHomeStatus(target.homeId, { signal }); }
         catch (error) {
@@ -172,6 +221,15 @@ export class TemperatureSynchronizationService implements TemperatureSynchroniza
         const statusRooms = Array.isArray(rooms) ? rooms : [];
         const matches = statusRooms.filter((item) => record(item)?.id === target.roomId);
         const targetRoom = matches.length === 1 ? record(matches[0]) : undefined;
+        if (sourceRoomId) {
+          const sourceMatches = statusRooms.filter((item) => record(item)?.id === sourceRoomId);
+          if (sourceMatches.some((item) => record(item)?.reachable === false)) {
+            add(mapping, result(mapping, "skipped", "source_room_unreachable", { sourceTemperature })); continue;
+          }
+          if (sourceMatches.length > 1) {
+            add(mapping, result(mapping, "skipped", "source_room_ambiguous", { sourceTemperature })); continue;
+          }
+        }
         if (!targetRoom || targetRoom.reachable === false) {
           add(mapping, result(mapping, "skipped", targetRoom ? "target_unreachable" : "target_status_missing", { sourceTemperature })); continue;
         }
@@ -195,8 +253,8 @@ export class TemperatureSynchronizationService implements TemperatureSynchroniza
             }
           }
         }
-        const latestReason = this.policy.sourceAgeReason(source.timestamp, this.configuration.maxReadingAgeMinutes, this.clock.now());
-        const decision = this.policy.decide(source.sourceTemperature, measured, this.configuration.dryRun, this.configuration.maxCorrectionC ?? 5);
+        const latestReason = this.policy.sourceAgeReason(sourceTimestamp, this.configuration.maxReadingAgeMinutes, this.clock.now());
+        const decision = this.policy.decide(sourceTemperatureValue, measured, this.configuration.dryRun, this.configuration.maxCorrectionC ?? 5);
         const detail = { sourceTemperature, currentTemperature: decision.currentTemperature, correctedTemperature: decision.correctedTemperature };
         if (latestReason) { add(mapping, result(mapping, "skipped", latestReason, detail)); continue; }
         if (decision.outcome !== "write") { add(mapping, result(mapping, decision.outcome, decision.reason, detail)); continue; }
@@ -210,7 +268,7 @@ export class TemperatureSynchronizationService implements TemperatureSynchroniza
           const response = record(await this.gateway.calibrateRoom({
             homeId: target.homeId, roomId: target.roomId,
             currentTemperature: decision.currentTemperature!, correctedTemperature: decision.correctedTemperature!, signal,
-            beforeWrite: () => this.policy.sourceAgeReason(source.timestamp, this.configuration.maxReadingAgeMinutes, this.clock.now())
+            beforeWrite: () => this.policy.sourceAgeReason(sourceTimestamp, this.configuration.maxReadingAgeMinutes, this.clock.now())
           }));
           const outcome = response?.outcome;
           let entry: CycleOutcome;

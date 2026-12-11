@@ -1,5 +1,5 @@
 import type { LoggerInterface } from "./interfaces/LoggerInterface.js";
-const ALLOWED_FIELDS = new Set(["timestamp", "level", "event", "cycleId", "mapping", "outcome", "sourceDeviceName", "targetHomeName", "targetRoomName", "sourceTemperature", "currentTemperature", "correctedTemperature", "errorCode", "durationMs", "redirectReason", "redirectHost"]);
+const ALLOWED_FIELDS = new Set(["timestamp", "level", "event", "cycleId", "mapping", "outcome", "sourceDeviceName", "sourceRoomName", "targetHomeName", "targetRoomName", "sourceTemperature", "currentTemperature", "correctedTemperature", "errorCode", "durationMs", "redirectReason", "redirectHost"]);
 const SAFE_CODES = new Set([
   "ETIMEDOUT", "ECONNRESET", "EAI_AGAIN", "ENOTFOUND", "ERR_NETWORK", "ERR_INVALID_SESSION", "ERR_RATE_LIMIT",
   "ENETWORK", "EABORTED", "EHOST", "EURL", "EHEADERS", "EOPTIONS", "EMETHOD",

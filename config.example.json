@@ -4,6 +4,11 @@
       "sourceDeviceName": "Home Coach Living Room",
       "targetHomeName": "Example Home",
       "targetRoomName": "Living Room"
+    },
+    {
+      "sourceRoomName": "Other",
+      "targetHomeName": "Example Home",
+      "targetRoomName": "Dressing Room"
     }
   ]
 }
