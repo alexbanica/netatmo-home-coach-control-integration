@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { TextDecoder } from "node:util";
 import type { ServiceConfigurationInterface, ServiceCredentials, ServiceMapping } from "../../shared/config/ServiceConfigurationInterface.js";
 
 const DEFAULT_SYNC_INTERVAL_MINUTES = 5;
@@ -8,6 +9,12 @@ const DEFAULT_HEALTHCHECK_PORT = 8080;
 const DEFAULT_HEALTHCHECK_MAX_CYCLE_SECONDS = 600;
 const DEFAULT_MAX_CORRECTION_C = 5;
 const DEFAULT_CALIBRATION_RETRY_UNCHANGED_CYCLES = 2;
+const SECRET_PATHS = Object.freeze({
+  ACCESS_TOKEN: "/run/secrets/ACCESS_TOKEN",
+  REFRESH_TOKEN: "/run/secrets/REFRESH_TOKEN",
+  CLIENT_SECRET: "/run/secrets/CLIENT_SECRET",
+  NETATMO_PASSWORD: "/run/secrets/NETATMO_PASSWORD"
+} as const);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -35,10 +42,34 @@ function positiveCelsius(value: string | undefined, name: string, fallback: numb
   return number;
 }
 
-function required(env: NodeJS.ProcessEnv, key: string): string {
-  const value = env[key];
+function required(value: string | undefined, key: string): string {
   if (typeof value !== "string" || value.trim() === "") {
     throw new Error(`Missing required environment variable: ${key}`);
+  }
+  return value;
+}
+
+async function credentialValue(env: NodeJS.ProcessEnv, key: keyof typeof SECRET_PATHS): Promise<string | undefined> {
+  let bytes: Buffer;
+  try {
+    bytes = await readFile(SECRET_PATHS[key]);
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") {
+      return env[key];
+    }
+    throw new Error(`Unable to read secret file for ${key}: unreadable`);
+  }
+
+  let value: string;
+  try {
+    value = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new Error(`Invalid secret file for ${key}: invalid_utf8`);
+  }
+  if (value.endsWith("\r\n")) value = value.slice(0, -2);
+  else if (value.endsWith("\n")) value = value.slice(0, -1);
+  if (value.trim() === "" || /[\0\r\n]/.test(value)) {
+    throw new Error(`Invalid secret file for ${key}: invalid_content`);
   }
   return value;
 }
@@ -123,19 +154,26 @@ export async function loadConfig({ env = process.env, cwd = process.cwd() }: Env
   const retryUnchangedCycles = positiveInteger(env.CALIBRATION_RETRY_UNCHANGED_CYCLES, "CALIBRATION_RETRY_UNCHANGED_CYCLES", DEFAULT_CALIBRATION_RETRY_UNCHANGED_CYCLES);
   const calibrationStateFile = resolve(cwd, env.CALIBRATION_STATE_FILE || "./calibration-state.json");
 
+  const [accessToken, refreshToken, clientSecret, password] = await Promise.all([
+    credentialValue(env, "ACCESS_TOKEN"),
+    credentialValue(env, "REFRESH_TOKEN"),
+    credentialValue(env, "CLIENT_SECRET"),
+    credentialValue(env, "NETATMO_PASSWORD")
+  ]);
+  const refreshValues = { REFRESH_TOKEN: refreshToken, CLIENT_ID: env.CLIENT_ID, CLIENT_SECRET: clientSecret };
   const refreshKeys = ["REFRESH_TOKEN", "CLIENT_ID", "CLIENT_SECRET"] as const;
-  const suppliedRefreshKeys = refreshKeys.filter((key) => typeof env[key] === "string" && env[key]?.trim() !== "");
+  const suppliedRefreshKeys = refreshKeys.filter((key) => typeof refreshValues[key] === "string" && refreshValues[key]?.trim() !== "");
   if (suppliedRefreshKeys.length !== 0 && suppliedRefreshKeys.length !== refreshKeys.length) {
     throw new Error("REFRESH_TOKEN, CLIENT_ID and CLIENT_SECRET must be supplied together");
   }
 
   const credentials: ServiceCredentials = Object.freeze({
-    accessToken: required(env, "ACCESS_TOKEN"),
-    refreshToken: suppliedRefreshKeys.length ? env.REFRESH_TOKEN : undefined,
+    accessToken: required(accessToken, "ACCESS_TOKEN"),
+    refreshToken: suppliedRefreshKeys.length ? refreshToken : undefined,
     clientId: suppliedRefreshKeys.length ? env.CLIENT_ID : undefined,
-    clientSecret: suppliedRefreshKeys.length ? env.CLIENT_SECRET : undefined,
-    username: required(env, "NETATMO_USERNAME"),
-    password: required(env, "NETATMO_PASSWORD")
+    clientSecret: suppliedRefreshKeys.length ? clientSecret : undefined,
+    username: required(env.NETATMO_USERNAME, "NETATMO_USERNAME"),
+    password: required(password, "NETATMO_PASSWORD")
   });
 
   return Object.freeze({
