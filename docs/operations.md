@@ -74,17 +74,40 @@ Before enabling live writes for this source, obtain separately authorized
 read-only provider evidence for account access, payload shape, and sample
 freshness. Physical thermostat behavior also remains unverified.
 
-Connection credentials and runtime settings come from environment variables.
-`CONFIG_FILE` selects the JSON file and defaults to `./config.json`.
+Runtime settings and account identifiers come from environment variables.
+`CONFIG_FILE` selects the JSON file and defaults to `./config.json`. Four
+sensitive credentials can each be read from a fixed Docker secret path.
+
+| Credential key | Secret file | Required / source rule |
+| --- | --- | --- |
+| `ACCESS_TOKEN` | `/run/secrets/ACCESS_TOKEN` | Yes, including dry-run; provisioned OAuth token for read APIs. A readable valid file takes precedence; if absent, use the environment value. |
+| `REFRESH_TOKEN` | `/run/secrets/REFRESH_TOKEN` | Part of the optional OAuth refresh group. |
+| `CLIENT_SECRET` | `/run/secrets/CLIENT_SECRET` | Part of the optional OAuth refresh group. |
+| `NETATMO_PASSWORD` | `/run/secrets/NETATMO_PASSWORD` | Yes, including dry-run; account password for web-session login. A readable valid file takes precedence; if absent, use the environment value. |
+
+A readable, valid file takes precedence over that key’s environment value.
+The service reads secret files as UTF-8 text and removes one terminal LF or
+CRLF while preserving all remaining whitespace. Empty or whitespace-only content, invalid UTF-8, NUL,
+or any remaining CR or LF makes the file invalid. A present invalid file or a
+read error other than a missing file stops startup, even when the matching
+environment value is usable. A missing individual file, including when
+`/run/secrets` is absent, falls back only that key to the environment. File
+failure diagnostics identify the key and safe failure category without
+including its value or raw filesystem error. Environment values keep their
+existing handling.
+
+`NETATMO_USERNAME` and `CLIENT_ID` remain environment variables. OAuth refresh
+is enabled only when `REFRESH_TOKEN`, `CLIENT_ID`, and `CLIENT_SECRET` are all
+present after resolving secret files and environment fallback. They may come
+from a mix of sources. If all three are absent, access-token-only mode remains
+available and logs a warning. A partial group stops startup. The access token,
+username, and password remain required, including in dry-run mode.
+
+The remaining settings come from environment variables.
 
 | Variable | Required | Default / rule |
 | --- | --- | --- |
-| `ACCESS_TOKEN` | Yes, including dry-run | Provisioned OAuth access token for the read APIs. |
 | `NETATMO_USERNAME` | Yes, including dry-run | Netatmo account email used for web-session login. |
-| `NETATMO_PASSWORD` | Yes, including dry-run | Netatmo account password used for web-session login. |
-| `REFRESH_TOKEN` | No | Optional OAuth refresh; must be supplied together with `CLIENT_ID` and `CLIENT_SECRET`. |
-| `CLIENT_ID` | No | Required with both other refresh values. |
-| `CLIENT_SECRET` | No | Required with both other refresh values. |
 | `CONFIG_FILE` | No | `./config.json`. |
 | `SYNC_INTERVAL_MINUTES` | No | `5`; positive integer. |
 | `MAX_READING_AGE_MINUTES` | No | `15`; positive integer, independent of the cycle interval. |
@@ -94,11 +117,11 @@ Connection credentials and runtime settings come from environment variables.
 | `DRY_RUN` | No | `false`; only literal `true` or `false` is accepted. |
 
 Malformed JSON, unknown keys, duplicate targets, invalid settings, incomplete
-refresh credentials, missing required credentials, or invalid/unreadable
-calibration state stop startup with a nonzero exit before API or calibration
-work. Dry-run still requires all three
-required credentials, performs reads and reports intended adjustments, but
-does not issue True Temperature writes.
+refresh credentials, missing required credentials, invalid/unreadable secret
+files, or invalid/unreadable calibration state stop startup with a nonzero exit
+before the scheduler, API or calibration work. Dry-run still requires the
+access token, username, and password, performs reads and reports intended
+adjustments, but does not issue True Temperature writes.
 
 ## OAuth and web-session credentials
 
@@ -391,6 +414,73 @@ the host `calibration-data` directory exists and is writable by UID 1000; set
 its ownership for the container's runtime user before starting. The state path
 in this command points inside that mounted directory. Run one container for
 each configuration.
+
+### Docker Swarm secrets
+
+Create and manage the secret objects outside this service. This illustrative,
+placeholder-only Compose fragment maps four externally provisioned, versioned
+Swarm secrets to the fixed paths the service reads. `uid` and `gid` 1000 and
+mode `0400` make each mounted file readable by the image's non-root `node`
+user. Supply `NETATMO_USERNAME` and, when refresh is enabled, `CLIENT_ID` as
+service environment values. Omit sensitive credential environment values when
+their files are mounted.
+
+```yaml
+services:
+  netatmo-homecoach:
+    image: forgejo.alexlab.nl/alexlab/netatmo-home-coach-control-integration:REPLACE_WITH_VERSION-node24-alpine
+    environment:
+      NETATMO_USERNAME: replace-with-netatmo-account-email
+      CLIENT_ID: replace-with-oauth-client-id
+    secrets:
+      - source: access_token_v1
+        target: ACCESS_TOKEN
+        uid: "1000"
+        gid: "1000"
+        mode: 0400
+      - source: refresh_token_v1
+        target: REFRESH_TOKEN
+        uid: "1000"
+        gid: "1000"
+        mode: 0400
+      - source: client_secret_v1
+        target: CLIENT_SECRET
+        uid: "1000"
+        gid: "1000"
+        mode: 0400
+      - source: netatmo_password_v1
+        target: NETATMO_PASSWORD
+        uid: "1000"
+        gid: "1000"
+        mode: 0400
+
+secrets:
+  access_token_v1:
+    external: true
+    name: netatmo_access_token_v1
+  refresh_token_v1:
+    external: true
+    name: netatmo_refresh_token_v1
+  client_secret_v1:
+    external: true
+    name: netatmo_client_secret_v1
+  netatmo_password_v1:
+    external: true
+    name: netatmo_password_v1
+```
+
+Replace the example external names with names of secrets already provisioned
+in the Swarm. For access-token-only mode, omit the
+refresh-token and client-secret entries and leave `REFRESH_TOKEN`,
+`CLIENT_SECRET`, and `CLIENT_ID` unset. To enable refresh, mount both refresh
+secrets and provide `CLIENT_ID`. Each mounted file still takes precedence only
+for its own key, and a missing file falls back to that key's environment value.
+An invalid or unreadable mounted file fails startup. Swarm secrets are
+immutable. To rotate one, provision a new versioned secret and update the
+service mapping. Applying that changed stack mapping with `docker stack deploy`
+replaces the affected service tasks. Each new process reads the mount at
+startup. Keep the old secret until all services that reference it have been
+updated. [Docker Swarm secrets documentation](https://docs.docker.com/engine/swarm/secrets/)
 
 ## CI and local checks
 

@@ -9,6 +9,8 @@ function startupOutcome(error: unknown): string {
     : "";
   const missing = message.match(/^Missing required environment variable: (ACCESS_TOKEN|NETATMO_USERNAME|NETATMO_PASSWORD)$/);
   if (missing) return `missing_${missing[1].toLowerCase()}`;
+  const secretFailure = message.match(/^(?:Invalid secret file|Unable to read secret file) for (ACCESS_TOKEN|REFRESH_TOKEN|CLIENT_SECRET|NETATMO_PASSWORD): (invalid_utf8|invalid_content|unreadable)$/);
+  if (secretFailure) return `secret_${secretFailure[1].toLowerCase()}_${secretFailure[2]}`;
   if (message.startsWith("Unable to read configuration file:")) return "config_file_unavailable";
   if (message.startsWith("Configuration file is not valid JSON:")) return "config_invalid_json";
   if (message.startsWith("SYNC_INTERVAL_MINUTES must be")) return "config_invalid_interval";
